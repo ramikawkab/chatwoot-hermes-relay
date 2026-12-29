@@ -715,3 +715,34 @@ async def test_failed_or_blocked_intake_leaves_labels_unsynced_so_re_adding_labe
 
     assert "Order not created" in services.private_notes()[-1]
     assert services.conversations[(1, 42)]["custom_attributes"] == {}  # unsynced so re-adding `new-order` runs again!
+
+
+async def test_mbs_reference_code_in_chat_is_surfaced_in_header_and_transcript(services):
+    services.conversations[(1, 88)] = {
+        "id": 88,
+        "inbox_id": 2,
+        "labels": ["new-order"],
+        "custom_attributes": {},
+        "meta": {"sender": {"name": "Nadine", "phone_number": "+96171792607"}},
+    }
+    services.history[(1, 88)] = [
+        {
+            "id": 1,
+            "message_type": 0,
+            "private": False,
+            "content": "Hi My Beloved Stories! I'd love to learn more about personalising a book for my child.\n\nRef MBS-SX593",
+            "attachments": [],
+        },
+        {"id": 2, "message_type": 0, "private": False, "content": "Noah, Lebanon's New Legend hardcover EN for Rami, boy", "attachments": []},
+    ]
+    services.hermes_reply = "Created #2421 (Rami — Lebanon's New Legend, Hardcover, EN) · Ref MBS-SX593.\n[[ORDER:#2421]] [[WAITING_PHOTO]]"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay.app), base_url="http://test") as client:
+        b = json.dumps(conv_updated(["new-order"], conversation_id=88)).encode()
+        await client.post("/chatwoot/webhook", content=b, headers=signed(b, delivery="ref1"))
+        await asyncio.sleep(0.2)
+
+    prompt = text_of(services.last_user_content())
+    assert "Detected Website/Ad Reference Code: MBS-SX593 (pass in channel_note)" in prompt
+    assert "Ref MBS-SX593" in prompt
+

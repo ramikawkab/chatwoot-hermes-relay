@@ -114,7 +114,8 @@ ORDER_SYSTEM_PROMPT = _env(
     "2. Use mbs_list_books to resolve exact book IDs and formats. Never invent or guess a book, child_name, or gender (girl/boy). "
     "If book, child_name, or gender is genuinely missing from the conversation, do NOT create a guessed order; write a short private note stating exactly what is missing.\n"
     "3. When creating the order with mbs_create_order:\n"
-    "   - Set channel to 'site_whatsapp' if the customer's first message came from the website WhatsApp button/link, 'repeat' if mbs_find_orders shows an earlier completed order for this parent, or 'ad_whatsapp' otherwise (never 'whatsapp').\n"
+    "   - Always check for a reference/ad code in the chat (such as 'Ref MBS-XXXXX' / 'MBS-XXXXX', also surfaced in the header when detected) and pass it in channel_note (e.g. channel_note='MBS-SX593') so Admin links the order to the exact Meta ad / website visit.\n"
+    "   - Set channel to 'repeat' if mbs_find_orders shows an earlier completed order for this parent, 'site_whatsapp' when a 'Ref MBS-XXXXX' code or website WhatsApp greeting is present, or 'ad_whatsapp' otherwise (never 'whatsapp').\n"
     "   - Parent phone & name come from the Chatwoot contact header unless the chat gives a better delivery phone/name.\n"
     "   - If 'self-pickup' is in the Chatwoot labels (or explicitly agreed in chat), set pickup=true.\n"
     "   - If 'paid' is in the Chatwoot labels, set paid_already=true and payment_method='whish' (if Whish is mentioned) or 'manual' (never 'cod' with paid_already=true). Otherwise default to payment_method='cod' unless unpaid Whish was agreed.\n"
@@ -611,6 +612,7 @@ async def answer_queued_now(grace: float = SHUTDOWN_GRACE_SECONDS) -> None:
 # Back-office order intake (`new-order`, `paid`, `self-pickup` on whatsapp-main)
 # ----------------------------------------------------------------------------
 ORDER_TAG_RE = re.compile(r"\[\[ORDER:([^\]]+)\]\]")
+MBS_REF_RE = re.compile(r"\bMBS[\s-]*([ABCDEFGHJKMNPQRSTUVWXYZ23456789]{5})(?![A-Z0-9])", re.IGNORECASE)
 WAITING_PHOTO_TAG = "[[WAITING_PHOTO]]"
 NOTE_PREFIX = "[MBS Agent]"
 
@@ -656,10 +658,16 @@ async def _build_order_context(conv: dict, messages: list[dict]) -> tuple[str, l
     # Find which audio attachments are the last MAX_ORDER_VOICES incoming voice notes, and which images are newest.
     audio_ids: list[int] = []
     image_entries: list[tuple[int, str, str | None]] = []
+    detected_refs: list[str] = []
     for idx, msg in enumerate(messages):
         if msg.get("private"):
             continue
         incoming = msg.get("message_type") in (0, "incoming")
+        if incoming:
+            for m in MBS_REF_RE.finditer(msg.get("content") or ""):
+                code = f"MBS-{m.group(1).upper()}"
+                if code not in detected_refs:
+                    detected_refs.append(code)
         for att in msg.get("attachments") or []:
             kind, url = att.get("file_type"), att.get("data_url") or ""
             if not url:
@@ -678,9 +686,10 @@ async def _build_order_context(conv: dict, messages: list[dict]) -> tuple[str, l
         f"Contact Name: {contact_name}",
         f"Contact Phone: {contact_phone}",
         f"Active Chatwoot Labels: {', '.join(labels) if labels else 'none'}",
-        "",
-        "=== Chronological Conversation History ===",
     ]
+    if detected_refs:
+        header.append(f"Detected Website/Ad Reference Code: {detected_refs[-1]} (pass in channel_note)")
+    header.extend(["", "=== Chronological Conversation History ==="])
     lines: list[str] = list(header)
     images: list[str] = []
     inline_bytes = 0
