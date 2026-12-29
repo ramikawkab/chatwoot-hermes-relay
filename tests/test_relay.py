@@ -695,3 +695,23 @@ async def test_contact_level_new_order_label_promotes_to_whatsapp_main_conversat
     assert len(services.hermes_calls) == 1
     assert "Created #2420" in services.private_notes()[-1]
     assert services.customer_texts() == []
+
+
+async def test_failed_or_blocked_intake_leaves_labels_unsynced_so_re_adding_label_retries(services):
+    services.conversations[(1, 42)] = {
+        "id": 42,
+        "inbox_id": 2,
+        "labels": ["new-order"],
+        "custom_attributes": {},
+        "meta": {"sender": {"name": "Rami", "phone_number": "+9613999888"}},
+    }
+    services.history[(1, 42)] = [{"id": 1, "message_type": 0, "private": False, "content": "Hi", "attachments": []}]
+    services.hermes_reply = "Order not created: child's name and book are missing."  # no [[ORDER:...]] tag
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay.app), base_url="http://test") as client:
+        b = json.dumps(conv_updated(["new-order"])).encode()
+        await client.post("/chatwoot/webhook", content=b, headers=signed(b, delivery="f1"))
+        await asyncio.sleep(0.2)
+
+    assert "Order not created" in services.private_notes()[-1]
+    assert services.conversations[(1, 42)]["custom_attributes"] == {}  # unsynced so re-adding `new-order` runs again!

@@ -114,7 +114,7 @@ ORDER_SYSTEM_PROMPT = _env(
     "2. Use mbs_list_books to resolve exact book IDs and formats. Never invent or guess a book, child_name, or gender (girl/boy). "
     "If book, child_name, or gender is genuinely missing from the conversation, do NOT create a guessed order; write a short private note stating exactly what is missing.\n"
     "3. When creating the order with mbs_create_order:\n"
-    "   - Always set channel='whatsapp'.\n"
+    "   - Set channel to 'site_whatsapp' if the customer's first message came from the website WhatsApp button/link, 'repeat' if mbs_find_orders shows an earlier completed order for this parent, or 'ad_whatsapp' otherwise (never 'whatsapp').\n"
     "   - Parent phone & name come from the Chatwoot contact header unless the chat gives a better delivery phone/name.\n"
     "   - If 'self-pickup' is in the Chatwoot labels (or explicitly agreed in chat), set pickup=true.\n"
     "   - If 'paid' is in the Chatwoot labels, set paid_already=true and payment_method='whish' (if Whish is mentioned) or 'manual' (never 'cod' with paid_already=true). Otherwise default to payment_method='cod' unless unpaid Whish was agreed.\n"
@@ -790,12 +790,14 @@ async def handle_order_event(key: Key) -> None:
 
     note_body, order_ref, waiting_photo = _parse_order_reply(raw_reply)
     final_order = order_ref or existing_order
-    new_synced = ",".join(sorted(synced | relevant))
-    merged_attrs: dict[str, str] = {"mbs_labels_synced": new_synced}
     if final_order:
-        merged_attrs["mbs_order"] = final_order
-        merged_attrs["mbs_waiting_photo"] = "true" if waiting_photo else "false"
-    await cw_merge_custom_attributes(account_id, conversation_id, merged_attrs)
+        new_synced = ",".join(sorted(synced | relevant))
+        merged_attrs: dict[str, str] = {
+            "mbs_labels_synced": new_synced,
+            "mbs_order": final_order,
+            "mbs_waiting_photo": "true" if waiting_photo else "false",
+        }
+        await cw_merge_custom_attributes(account_id, conversation_id, merged_attrs)
     if note_body:
         await cw_send(account_id, conversation_id, f"{NOTE_PREFIX}\n{note_body}", private=True)
 
