@@ -56,7 +56,20 @@ def _env(name: str, default: str | None = None, required: bool = False) -> str:
 
 CHATWOOT_URL = _env("CHATWOOT_URL", required=True).rstrip("/")
 CHATWOOT_BOT_TOKEN = _env("CHATWOOT_BOT_TOKEN", required=True)
+CHATWOOT_API_TOKEN = _env("CHATWOOT_API_TOKEN")  # user token for reading full history & custom_attributes
 CHATWOOT_WEBHOOK_SECRET = _env("CHATWOOT_WEBHOOK_SECRET", required=True)
+
+ORDER_LABEL = _env("ORDER_LABEL", "new-order").strip().lower()
+ORDER_MODIFIER_LABELS = frozenset(
+    k.strip().lower() for k in _env("ORDER_MODIFIER_LABELS", "paid,self-pickup").split(",") if k.strip()
+)
+ORDER_INBOX_IDS = frozenset(
+    int(x.strip()) for x in _env("ORDER_INBOX_IDS", "2").split(",") if x.strip().isdigit()
+)
+ORDER_BATCH_SECONDS = float(_env("ORDER_BATCH_SECONDS", "4"))
+MAX_ORDER_PHOTOS = int(_env("MAX_ORDER_PHOTOS", "6"))
+MAX_ORDER_VOICES = int(_env("MAX_ORDER_VOICES", "5"))
+ADMIN_BASE_URL = _env("ADMIN_BASE_URL", "https://admin.mybelovedstories.com").rstrip("/")
 
 HERMES_API_URL = _env("HERMES_API_URL", required=True).rstrip("/")
 HERMES_API_KEY = _env("HERMES_API_KEY", required=True)
@@ -88,6 +101,28 @@ MEDIA_RULES = (
     "line; they receive it as a photo."
 )
 HANDOFF_MARKER = "[[HANDOFF]]"
+ORDER_SYSTEM_PROMPT = _env(
+    "ORDER_SYSTEM_PROMPT",
+    "You are the silent back-office order operator for My Beloved Stories. "
+    "A team member just tagged a WhatsApp conversation in Chatwoot, which IS the human confirmation to execute immediately. "
+    "NEVER ask for confirmation before calling mbs_create_order, mbs_add_photo, mbs_order_action, or mbs_delivery. "
+    "Your reply is posted ONLY as a private internal note in Chatwoot for our team (never seen by the customer). "
+    "Follow these rules strictly:\n"
+    "1. Check mbs_find_orders with the customer's phone first so you never create a duplicate of an order already entered.\n"
+    "2. Use mbs_list_books to resolve exact book IDs and formats. Never invent or guess a book, child_name, or gender (girl/boy). "
+    "If book, child_name, or gender is genuinely missing from the conversation, do NOT create a guessed order; write a short private note stating exactly what is missing.\n"
+    "3. When creating the order with mbs_create_order:\n"
+    "   - Always set channel='whatsapp'.\n"
+    "   - Parent phone & name come from the Chatwoot contact header unless the chat gives a better delivery phone/name.\n"
+    "   - If 'self-pickup' is in the Chatwoot labels (or explicitly agreed in chat), set pickup=true.\n"
+    "   - If 'paid' is in the Chatwoot labels, set paid_already=true and payment_method='whish' (if Whish is mentioned) or 'manual' (never 'cod' with paid_already=true). Otherwise default to payment_method='cod' unless unpaid Whish was agreed.\n"
+    "   - If a custom price was agreed in chat: use 'total' + 'reason' whenever pickup=true, items, letter, or reuse_order_id is used; use 'amount' only on plain single/multi-storybook courier orders.\n"
+    "   - If the customer ordered for multiple children, link them in one checkout via extra_books.\n"
+    "   - Pass each child's clearest face photo URL via photo_link using the exact URL from the transcript. If no photo was sent yet, still create the order without photo_link.\n"
+    "4. Immediately after creating the order (or adding a photo), if at least one child has both a photo and gender, call mbs_order_action with action='generate_sheets' on the main order (passing any extra order numbers in 'orders') so Character Sheet and puzzle generation start right away.\n"
+    "5. Keep your private note concise (2-5 lines): order number(s), child + book + format + language, payment & delivery/self-pickup, whether Character Sheet generation started or what is still missing, and link https://admin.mybelovedstories.com/orders/<order_id> when known.\n"
+    "6. On the very last line of your response, output machine tags: [[ORDER:#1234]] (comma-separated if multiple, when an order exists) and [[WAITING_PHOTO]] (only if an order still needs a child photo).",
+)
 HANDOFF_KEYWORDS = [
     k.strip().lower()
     for k in _env("HANDOFF_KEYWORDS", "human,real person,agent,representative").split(",")
@@ -132,6 +167,10 @@ seen_deliveries: "OrderedDict[str, float]" = OrderedDict()
 pending: dict[Key, list[dict]] = defaultdict(list)  # messages waiting for the conversation to go quiet
 timers: dict[Key, asyncio.Task] = {}
 handed_off_at: dict[Key, float] = {}  # when the conversation last left pending
+order_locks: dict[Key, asyncio.Lock] = defaultdict(asyncio.Lock)
+order_timers: dict[Key, asyncio.Task] = {}
+order_photo_pending: dict[Key, list[dict]] = defaultdict(list)
+order_photo_timers: dict[Key, asyncio.Task] = {}
 running: set[asyncio.Task] = set()  # keeps background tasks referenced until they finish
 
 
@@ -223,19 +262,50 @@ async def _download(url: str, limit: int, public_only: bool) -> tuple[bytes, str
 # ----------------------------------------------------------------------------
 # Chatwoot API helpers
 # ----------------------------------------------------------------------------
-def _cw_headers() -> dict:
-    return {"api_access_token": CHATWOOT_BOT_TOKEN}
+def _cw_headers(api: bool = False) -> dict:
+    token = (CHATWOOT_API_TOKEN or CHATWOOT_BOT_TOKEN) if api else CHATWOOT_BOT_TOKEN
+    return {"api_access_token": token}
+
+
+def _conversation_url(account_id: int, conversation_id: int) -> str:
+    return f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conversation_id}"
 
 
 def _messages_url(account_id: int, conversation_id: int) -> str:
-    return f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/conversations/{conversation_id}/messages"
+    return f"{_conversation_url(account_id, conversation_id)}/messages"
 
 
 async def cw_send(account_id: int, conversation_id: int, content: str, private: bool = False) -> None:
     body = {"content": content, "message_type": "outgoing", "private": private}
-    r = await http.post(_messages_url(account_id, conversation_id), json=body, headers=_cw_headers())
+    # Private notes on open/unassigned conversations require the user API token when set.
+    r = await http.post(_messages_url(account_id, conversation_id), json=body, headers=_cw_headers(api=private))
     if r.status_code >= 300:
         log.error("Chatwoot send failed: %s %s", r.status_code, r.text[:300])
+
+
+async def cw_get_conversation(account_id: int, conversation_id: int) -> dict:
+    r = await http.get(_conversation_url(account_id, conversation_id), headers=_cw_headers(api=True))
+    r.raise_for_status()
+    return r.json()
+
+
+async def cw_get_messages(account_id: int, conversation_id: int) -> list[dict]:
+    r = await http.get(
+        f"{_messages_url(account_id, conversation_id)}?after=0&before=2147483647",
+        headers=_cw_headers(api=True),
+    )
+    r.raise_for_status()
+    return r.json().get("payload") or []
+
+
+async def cw_merge_custom_attributes(account_id: int, conversation_id: int, attrs: dict) -> None:
+    r = await http.post(
+        f"{_conversation_url(account_id, conversation_id)}/custom_attributes",
+        json={"custom_attributes": attrs, "merge": True},
+        headers=_cw_headers(api=True),
+    )
+    if r.status_code >= 300:
+        log.error("Chatwoot custom_attributes failed: %s %s", r.status_code, r.text[:300])
 
 
 async def cw_send_image(account_id: int, conversation_id: int, data: bytes, content_type: str) -> None:
@@ -292,9 +362,10 @@ async def transcribe(data_url: str) -> str:
 # ----------------------------------------------------------------------------
 # Hermes
 # ----------------------------------------------------------------------------
-async def ask_hermes(session_id: str, content: str | list) -> str:
+async def ask_hermes(session_id: str, content: str | list, system_prompt: str | None = None) -> str:
     # Hermes keeps the conversation under X-Hermes-Session-Id, so only the new turn is sent.
-    messages = [{"role": "system", "content": f"{SYSTEM_PROMPT}\n\n{MEDIA_RULES}"}, {"role": "user", "content": content}]
+    sys_text = system_prompt if system_prompt is not None else f"{SYSTEM_PROMPT}\n\n{MEDIA_RULES}"
+    messages = [{"role": "system", "content": sys_text}, {"role": "user", "content": content}]
     headers = {"Authorization": f"Bearer {HERMES_API_KEY}", "X-Hermes-Session-Id": session_id}
     body = {"model": HERMES_MODEL, "messages": messages, "stream": False}
     r = await http.post(f"{HERMES_API_URL}/v1/chat/completions", json=body, headers=headers, timeout=HERMES_TIMEOUT)
@@ -517,8 +588,313 @@ async def answer_queued_now(grace: float = SHUTDOWN_GRACE_SECONDS) -> None:
         timers.pop(key, None)
         waiting.cancel()
         _start(_answer(key))
+    for key, waiting in list(order_timers.items()):
+        order_timers.pop(key, None)
+        waiting.cancel()
+        _start(_run_order_event(key))
+    for key, waiting in list(order_photo_timers.items()):
+        order_photo_timers.pop(key, None)
+        waiting.cancel()
+        _start(_run_order_photos(key))
     if running:
         await asyncio.wait(set(running), timeout=grace)
+
+
+# ----------------------------------------------------------------------------
+# Back-office order intake (`new-order`, `paid`, `self-pickup` on whatsapp-main)
+# ----------------------------------------------------------------------------
+ORDER_TAG_RE = re.compile(r"\[\[ORDER:([^\]]+)\]\]")
+WAITING_PHOTO_TAG = "[[WAITING_PHOTO]]"
+NOTE_PREFIX = "[MBS Agent]"
+
+
+def _parse_order_reply(reply: str) -> tuple[str, str | None, bool]:
+    order_match = ORDER_TAG_RE.search(reply)
+    order_ref = order_match.group(1).strip() if order_match else None
+    waiting_photo = WAITING_PHOTO_TAG in reply
+    cleaned = ORDER_TAG_RE.sub("", reply).replace(WAITING_PHOTO_TAG, "").strip()
+    return cleaned, order_ref, waiting_photo
+
+
+def _synced_set(attrs: dict) -> set[str]:
+    raw = str((attrs or {}).get("mbs_labels_synced") or "")
+    return {x.strip().lower() for x in raw.split(",") if x.strip()}
+
+
+def _relevant_order_labels(labels: list | set) -> set[str]:
+    lowered = {str(x).strip().lower() for x in (labels or []) if str(x).strip()}
+    if ORDER_LABEL not in lowered:
+        return set()
+    return {ORDER_LABEL} | (lowered & ORDER_MODIFIER_LABELS)
+
+
+def _needs_order_sync(labels: list | set, attrs: dict) -> bool:
+    relevant = _relevant_order_labels(labels)
+    if not relevant:
+        return False
+    synced = _synced_set(attrs)
+    if not (attrs or {}).get("mbs_order") and ORDER_LABEL not in synced:
+        return True
+    if (attrs or {}).get("mbs_order") and ((relevant & ORDER_MODIFIER_LABELS) - synced):
+        return True
+    return False
+
+
+async def _build_order_context(conv: dict, messages: list[dict]) -> tuple[str, list[str]]:
+    sender = ((conv.get("meta") or {}).get("sender")) or {}
+    contact_name = (sender.get("name") or "").strip() or "Unknown"
+    contact_phone = (sender.get("phone_number") or "").strip() or "Unknown"
+    labels = sorted({str(x).strip().lower() for x in (conv.get("labels") or []) if str(x).strip()})
+
+    # Find which audio attachments are the last MAX_ORDER_VOICES incoming voice notes, and which images are newest.
+    audio_ids: list[int] = []
+    image_entries: list[tuple[int, str, str | None]] = []
+    for idx, msg in enumerate(messages):
+        if msg.get("private"):
+            continue
+        incoming = msg.get("message_type") in (0, "incoming")
+        for att in msg.get("attachments") or []:
+            kind, url = att.get("file_type"), att.get("data_url") or ""
+            if not url:
+                continue
+            if incoming and kind == "audio":
+                audio_ids.append(att.get("id") or idx)
+            elif incoming and kind == "image":
+                image_entries.append((att.get("id") or idx, url, att.get("extension")))
+
+    transcribe_allow = set(audio_ids[-MAX_ORDER_VOICES:])
+    inline_allow = {entry[0] for entry in image_entries[-MAX_ORDER_PHOTOS:]}
+
+    header = [
+        "=== Chatwoot WhatsApp Order Intake ===",
+        f"Conversation ID: {conv.get('id')}",
+        f"Contact Name: {contact_name}",
+        f"Contact Phone: {contact_phone}",
+        f"Active Chatwoot Labels: {', '.join(labels) if labels else 'none'}",
+        "",
+        "=== Chronological Conversation History ===",
+    ]
+    lines: list[str] = list(header)
+    images: list[str] = []
+    inline_bytes = 0
+    photo_num = 0
+
+    for idx, msg in enumerate(messages):
+        msg_type = msg.get("message_type")
+        is_private = bool(msg.get("private"))
+        text = (msg.get("content") or "").strip()
+        if is_private:
+            if not text or text.startswith((NOTE_PREFIX, "[Relay]")):
+                continue
+            speaker = "Team Note"
+        elif msg_type in (0, "incoming"):
+            speaker = "Customer"
+        elif msg_type in (1, "outgoing"):
+            speaker = "Team"
+        else:
+            continue
+
+        parts: list[str] = []
+        if text:
+            parts.append(text)
+
+        for att in msg.get("attachments") or []:
+            kind, url = att.get("file_type"), att.get("data_url") or ""
+            att_key = att.get("id") or idx
+            if kind == "image" and url:
+                if speaker == "Customer":
+                    photo_num += 1
+                    tag = f"[Customer Photo {photo_num}: {url}]"
+                    if att_key in inline_allow:
+                        try:
+                            data, content_type = await _download(url, MAX_IMAGE_BYTES, public_only=False)
+                            if inline_bytes + len(data) <= MAX_INLINE_IMAGE_BYTES:
+                                inline_bytes += len(data)
+                                if not content_type.startswith("image/"):
+                                    guessed = mimetypes.guess_type(f"photo.{att.get('extension') or 'jpg'}")[0] or ""
+                                    content_type = guessed if guessed.startswith("image/") else "image/jpeg"
+                                images.append(f"data:{content_type};base64,{base64.b64encode(data).decode()}")
+                                tag = f"[Customer Photo {photo_num} (shown inline): {url}]"
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("Could not download customer photo %s: %s", url, exc)
+                    parts.append(tag)
+                else:
+                    parts.append(f"[Team Image: {url}]")
+            elif kind == "audio" and url and speaker == "Customer":
+                if att_key in transcribe_allow and OPENAI_API_KEY:
+                    try:
+                        transcript = await transcribe(url)
+                        parts.append(f"(voice note) {transcript}" if transcript else "[Silent voice note]")
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("Order voice note transcription failed: %s", exc)
+                        parts.append("[Voice note — transcription failed]")
+                else:
+                    parts.append("[Earlier voice note]")
+
+        if parts:
+            lines.append(f"[{speaker}] " + "\n".join(parts))
+
+    return "\n".join(lines), images
+
+
+async def handle_order_event(key: Key) -> None:
+    account_id, conversation_id = key
+    try:
+        conv = await cw_get_conversation(account_id, conversation_id)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Could not fetch conversation %s for order intake", key)
+        await cw_send(account_id, conversation_id, f"{NOTE_PREFIX} Could not read conversation: {type(exc).__name__}", private=True)
+        return
+
+    if conv.get("inbox_id") not in ORDER_INBOX_IDS:
+        return
+    labels = conv.get("labels") or []
+    attrs = conv.get("custom_attributes") or {}
+    if not _needs_order_sync(labels, attrs):
+        return
+
+    relevant = _relevant_order_labels(labels)
+    synced = _synced_set(attrs)
+    existing_order = (attrs.get("mbs_order") or "").strip()
+    session_id = f"chatwoot-order-{account_id}-{conversation_id}"
+
+    try:
+        if not existing_order and ORDER_LABEL not in synced:
+            messages = await cw_get_messages(account_id, conversation_id)
+            prompt_text, images = await _build_order_context(conv, messages)
+            content: str | list = (
+                [{"type": "text", "text": prompt_text}] + [{"type": "image_url", "image_url": {"url": i}} for i in images]
+                if images
+                else prompt_text
+            )
+        else:
+            added = sorted((relevant & ORDER_MODIFIER_LABELS) - synced)
+            content = (
+                f"Chatwoot label update on conversation {conversation_id} for existing order {existing_order}: "
+                f"newly added label(s): {', '.join(added)}.\n"
+                "Apply them in Admin now ('paid' -> mbs_order_action mark_paid, or update payment_method to whish/manual first if cod; "
+                "'self-pickup' -> mbs_delivery action='handover' handover='customer') and reply with a 1-2 line private note summary plus [[ORDER:...]]."
+            )
+        raw_reply = await ask_hermes(session_id, content, system_prompt=ORDER_SYSTEM_PROMPT)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Hermes order intake failed for %s", key)
+        await cw_send(account_id, conversation_id, f"{NOTE_PREFIX} Order intake failed: {type(exc).__name__}", private=True)
+        return
+
+    note_body, order_ref, waiting_photo = _parse_order_reply(raw_reply)
+    final_order = order_ref or existing_order
+    new_synced = ",".join(sorted(synced | relevant))
+    merged_attrs: dict[str, str] = {"mbs_labels_synced": new_synced}
+    if final_order:
+        merged_attrs["mbs_order"] = final_order
+        merged_attrs["mbs_waiting_photo"] = "true" if waiting_photo else "false"
+    await cw_merge_custom_attributes(account_id, conversation_id, merged_attrs)
+    if note_body:
+        await cw_send(account_id, conversation_id, f"{NOTE_PREFIX}\n{note_body}", private=True)
+
+
+async def handle_order_photos(key: Key, batch: list[dict]) -> None:
+    account_id, conversation_id = key
+    try:
+        conv = await cw_get_conversation(account_id, conversation_id)
+    except Exception:  # noqa: BLE001
+        log.exception("Could not read conversation %s for follow-up photo", key)
+        return
+    attrs = conv.get("custom_attributes") or {}
+    order_ref = (attrs.get("mbs_order") or "").strip()
+    if not order_ref or attrs.get("mbs_waiting_photo") != "true":
+        return
+
+    lines = [f"Follow-up customer message(s) with photo(s) for existing order {order_ref}:"]
+    images: list[str] = []
+    inline_bytes = 0
+    photo_num = 0
+    for payload in batch:
+        text = (payload.get("content") or "").strip()
+        if text:
+            lines.append(f"[Customer] {text}")
+        for att in payload.get("attachments") or []:
+            if att.get("file_type") == "image" and att.get("data_url"):
+                photo_num += 1
+                url = att["data_url"]
+                lines.append(f"[New Customer Photo {photo_num}: {url}]")
+                try:
+                    data, content_type = await _download(url, MAX_IMAGE_BYTES, public_only=False)
+                    if inline_bytes + len(data) <= MAX_INLINE_IMAGE_BYTES:
+                        inline_bytes += len(data)
+                        if not content_type.startswith("image/"):
+                            content_type = "image/jpeg"
+                        images.append(f"data:{content_type};base64,{base64.b64encode(data).decode()}")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Could not load follow-up photo %s: %s", url, exc)
+
+    if photo_num == 0:
+        return
+    lines.append(
+        "Attach the child's photo to the order with mbs_add_photo and start Character Sheet generation with "
+        "mbs_order_action action='generate_sheets'. End with [[ORDER:...]] (and [[WAITING_PHOTO]] only if another child still lacks a photo)."
+    )
+    text_prompt = "\n".join(lines)
+    content: str | list = (
+        [{"type": "text", "text": text_prompt}] + [{"type": "image_url", "image_url": {"url": i}} for i in images]
+        if images
+        else text_prompt
+    )
+    try:
+        raw_reply = await ask_hermes(f"chatwoot-order-{account_id}-{conversation_id}", content, system_prompt=ORDER_SYSTEM_PROMPT)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Hermes follow-up photo failed for %s", key)
+        await cw_send(account_id, conversation_id, f"{NOTE_PREFIX} Photo attach failed: {type(exc).__name__}", private=True)
+        return
+
+    note_body, new_order_ref, waiting_photo = _parse_order_reply(raw_reply)
+    await cw_merge_custom_attributes(
+        account_id,
+        conversation_id,
+        {"mbs_order": new_order_ref or order_ref, "mbs_waiting_photo": "true" if waiting_photo else "false"},
+    )
+    if note_body:
+        await cw_send(account_id, conversation_id, f"{NOTE_PREFIX}\n{note_body}", private=True)
+
+
+def enqueue_order_event(key: Key) -> None:
+    waiting = order_timers.pop(key, None)
+    if waiting:
+        waiting.cancel()
+    order_timers[key] = _start(_order_event_when_quiet(key))
+
+
+async def _order_event_when_quiet(key: Key) -> None:
+    await asyncio.sleep(ORDER_BATCH_SECONDS)
+    order_timers.pop(key, None)
+    await _run_order_event(key)
+
+
+async def _run_order_event(key: Key) -> None:
+    async with order_locks[key]:
+        await handle_order_event(key)
+
+
+def enqueue_order_photo(payload: dict) -> None:
+    key = (payload["account"]["id"], payload["conversation"]["id"])
+    order_photo_pending[key].append(payload)
+    waiting = order_photo_timers.pop(key, None)
+    if waiting:
+        waiting.cancel()
+    order_photo_timers[key] = _start(_order_photos_when_quiet(key))
+
+
+async def _order_photos_when_quiet(key: Key) -> None:
+    await asyncio.sleep(ORDER_BATCH_SECONDS)
+    order_photo_timers.pop(key, None)
+    await _run_order_photos(key)
+
+
+async def _run_order_photos(key: Key) -> None:
+    async with order_locks[key]:
+        batch = order_photo_pending.pop(key, [])
+        if batch:
+            await handle_order_photos(key, batch)
 
 
 # ----------------------------------------------------------------------------
@@ -555,6 +931,19 @@ async def chatwoot_webhook(request: Request) -> dict:
             return {"status": "stopped"}
         return {"status": "ignored", "reason": "status"}
 
+    # Back-office order intake when `new-order` (or `paid` / `self-pickup` alongside it) is added on whatsapp-main
+    if payload.get("event") == "conversation_updated":
+        if not CHATWOOT_API_TOKEN:
+            return {"status": "ignored", "reason": "no api token"}
+        if payload.get("inbox_id") not in ORDER_INBOX_IDS:
+            return {"status": "ignored", "reason": "inbox"}
+        if not payload.get("account") or not payload.get("id"):
+            return {"status": "ignored", "reason": "missing ids"}
+        if not _needs_order_sync(payload.get("labels") or [], payload.get("custom_attributes") or {}):
+            return {"status": "ignored", "reason": "labels unchanged"}
+        enqueue_order_event((payload["account"]["id"], payload["id"]))
+        return {"status": "order_queued"}
+
     # Only new incoming customer messages
     if payload.get("event") != "message_created":
         return {"status": "ignored", "reason": "event"}
@@ -563,10 +952,26 @@ async def chatwoot_webhook(request: Request) -> dict:
     if payload.get("private"):
         return {"status": "ignored", "reason": "private note"}
     conversation = payload.get("conversation") or {}
-    if ONLY_PENDING and conversation.get("status") != "pending":
-        return {"status": "ignored", "reason": "not pending"}
     if not payload.get("account") or not conversation.get("id"):
         return {"status": "ignored", "reason": "missing ids"}
+
+    # Follow-up customer photo on an active `new-order` waiting for a photo (silent private note, even on open chats)
+    conv_inbox = conversation.get("inbox_id") or payload.get("inbox", {}).get("id")
+    conv_labels = {str(x).strip().lower() for x in (conversation.get("labels") or [])}
+    conv_attrs = conversation.get("custom_attributes") or {}
+    has_image = any((a.get("file_type") == "image") for a in (payload.get("attachments") or []))
+    if (
+        CHATWOOT_API_TOKEN
+        and conv_inbox in ORDER_INBOX_IDS
+        and ORDER_LABEL in conv_labels
+        and conv_attrs.get("mbs_waiting_photo") == "true"
+        and has_image
+    ):
+        enqueue_order_photo(payload)
+        return {"status": "order_photo_queued"}
+
+    if ONLY_PENDING and conversation.get("status") != "pending":
+        return {"status": "ignored", "reason": "not pending"}
 
     enqueue(payload)
     return {"status": "accepted"}

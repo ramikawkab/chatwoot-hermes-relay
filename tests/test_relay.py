@@ -40,6 +40,9 @@ class Services:
         self.transcribe_calls = []  # raw multipart bodies
         self.sent = []  # what reached the Chatwoot conversation, in order
         self.fetched = []  # (address connected to, Host header) for every download
+        self.conversations = {}  # (account_id, conv_id) -> dict
+        self.history = {}  # (account_id, conv_id) -> list[dict]
+        self.custom_attr_calls = []  # (headers, json body)
         self.files = {
             PHOTO_URL: (PHOTO, "image/jpeg"),
             VOICE_URL: (VOICE, "audio/ogg"),
@@ -70,12 +73,31 @@ class Services:
         if request.method == "POST" and url.endswith("/toggle_status"):
             self.sent.append({"status": json.loads(request.content)["status"], "url": url})
             return httpx.Response(200, json={})
+        if request.method == "POST" and url.endswith("/custom_attributes"):
+            body = json.loads(request.content)
+            self.custom_attr_calls.append((dict(request.headers), body))
+            parts = url.split("/")
+            key = (int(parts[parts.index("accounts") + 1]), int(parts[parts.index("conversations") + 1]))
+            conv = self.conversations.setdefault(key, {"id": key[1], "inbox_id": 2, "labels": [], "custom_attributes": {}})
+            if body.get("merge"):
+                conv.setdefault("custom_attributes", {}).update(body.get("custom_attributes") or {})
+            else:
+                conv["custom_attributes"] = dict(body.get("custom_attributes") or {})
+            return httpx.Response(200, json={"custom_attributes": conv["custom_attributes"]})
+        if request.method == "GET" and "/conversations/" in url and request.url.path.endswith("/messages"):
+            parts = request.url.path.split("/")
+            key = (int(parts[parts.index("accounts") + 1]), int(parts[parts.index("conversations") + 1]))
+            return httpx.Response(200, json={"payload": self.history.get(key, [])})
+        if request.method == "GET" and "/conversations/" in url:
+            parts = request.url.path.split("/")
+            key = (int(parts[parts.index("accounts") + 1]), int(parts[parts.index("conversations") + 1]))
+            return httpx.Response(200, json=self.conversations.get(key, {"id": key[1], "inbox_id": 2, "labels": [], "custom_attributes": {}}))
         if request.method == "POST" and url.endswith("/messages"):
             if request.headers["content-type"].startswith("multipart/form-data"):
                 self.sent.append({"attachment": request.content, "url": url})
             else:
                 body = json.loads(request.content)
-                self.sent.append({"text": body["content"], "private": body["private"], "url": url})
+                self.sent.append({"text": body["content"], "private": body["private"], "url": url, "token": request.headers.get("api_access_token")})
             return httpx.Response(200, json={})
         self.fetched.append((request.url.host, host))
         if url in self.files:
@@ -115,6 +137,9 @@ def services(monkeypatch):
     relay.pending.clear()
     relay.timers.clear()
     relay.handed_off_at.clear()
+    relay.order_timers.clear()
+    relay.order_photo_pending.clear()
+    relay.order_photo_timers.clear()
 
 
 def message(content="", attachments=None, conversation_id=7, account_id=1):
@@ -444,10 +469,13 @@ def test_ordinary_text_with_the_word_media_is_left_alone(prose):
 # ----------------------------------------------------------------------------
 # The webhook
 # ----------------------------------------------------------------------------
-def signed(body: bytes, secret="hook-secret"):
+def signed(body: bytes, secret="hook-secret", delivery=None):
     ts = str(int(time.time()))
     sig = "sha256=" + hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
-    return {"X-Chatwoot-Timestamp": ts, "X-Chatwoot-Signature": sig, "Content-Type": "application/json"}
+    headers = {"X-Chatwoot-Timestamp": ts, "X-Chatwoot-Signature": sig, "Content-Type": "application/json"}
+    if delivery:
+        headers["X-Chatwoot-Delivery"] = delivery
+    return headers
 
 
 def test_webhook_queues_a_signed_incoming_message(monkeypatch):
@@ -469,3 +497,152 @@ def test_webhook_refuses_a_bad_signature(monkeypatch):
     r = TestClient(relay.app).post("/chatwoot/webhook", content=body, headers=signed(body, secret="wrong"))
 
     assert r.status_code == 401 and queued == []
+
+
+# ----------------------------------------------------------------------------
+# Back-office `new-order` intake (silent private notes, whatsapp-main only)
+# ----------------------------------------------------------------------------
+def conv_updated(labels, inbox_id=2, custom_attributes=None, conversation_id=42, account_id=1):
+    return {
+        "event": "conversation_updated",
+        "id": conversation_id,
+        "inbox_id": inbox_id,
+        "status": "open",
+        "labels": labels,
+        "custom_attributes": custom_attributes or {},
+        "account": {"id": account_id},
+    }
+
+
+async def test_new_order_reads_full_history_posts_private_note_and_never_messages_customer(services):
+    services.conversations[(1, 42)] = {
+        "id": 42,
+        "inbox_id": 2,
+        "status": "open",
+        "labels": ["new-order", "paid", "self-pickup"],
+        "custom_attributes": {},
+        "meta": {"sender": {"name": "Rana Haddad", "phone_number": "+9613123456"}},
+    }
+    services.history[(1, 42)] = [
+        {"id": 1, "message_type": 0, "private": False, "content": "Hi, Floating Castle hardcover in English for Layal, girl, 5", "attachments": []},
+        {"id": 2, "message_type": 0, "private": False, "content": "", "attachments": [{"id": 10, "file_type": "image", "data_url": PHOTO_URL, "extension": "jpg"}]},
+        {"id": 3, "message_type": 0, "private": False, "content": "", "attachments": [{"id": 11, "file_type": "audio", "data_url": VOICE_URL}]},
+        {"id": 4, "message_type": 1, "private": False, "content": "Confirmed! Self pickup at Cicero, paid via Whish.", "attachments": []},
+    ]
+    services.hermes_reply = "Created #2415 (Layal — Floating Castle, Hardcover, EN). Sheet generating.\n[[ORDER:#2415]]"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay.app), base_url="http://test") as client:
+        body = json.dumps(conv_updated(["new-order"])).encode()
+        r = await client.post("/chatwoot/webhook", content=body, headers=signed(body, delivery="d1"))
+        assert r.json() == {"status": "order_queued"}
+        await asyncio.sleep(0.2)
+
+    assert len(services.hermes_calls) == 1
+    headers, req = services.hermes_calls[0]
+    assert headers["X-Hermes-Session-Id"] == "chatwoot-order-1-42"
+    assert req["messages"][0]["content"] == relay.ORDER_SYSTEM_PROMPT
+    user_text = text_of(req["messages"][1]["content"])
+    assert "Rana Haddad" in user_text and "+9613123456" in user_text
+    assert "new-order, paid, self-pickup" in user_text
+    assert PHOTO_URL in user_text
+    assert "(voice note) I want a book for Noah" in user_text
+    assert "Self pickup at Cicero" in user_text
+    assert len(parts(req["messages"][1]["content"], "image_url")) == 1
+
+    # Silent back-office only: ZERO public customer messages, 1 private note with [[ORDER:...]] stripped
+    assert services.customer_texts() == []
+    notes = services.private_notes()
+    assert len(notes) == 1
+    assert "Created #2415" in notes[0] and "[[ORDER" not in notes[0]
+    assert services.sent[-1]["token"] == "user-api-token"
+
+    # Custom attributes merged cleanly and loop-proof on subsequent webhook
+    assert services.custom_attr_calls[-1][1] == {
+        "custom_attributes": {
+            "mbs_labels_synced": "new-order,paid,self-pickup",
+            "mbs_order": "#2415",
+            "mbs_waiting_photo": "false",
+        },
+        "merge": True,
+    }
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay.app), base_url="http://test") as client:
+        body2 = json.dumps(conv_updated(["new-order", "paid", "self-pickup"], custom_attributes=services.conversations[(1, 42)]["custom_attributes"])).encode()
+        r2 = await client.post("/chatwoot/webhook", content=body2, headers=signed(body2, delivery="d2"))
+        assert r2.json() == {"status": "ignored", "reason": "labels unchanged"}
+
+
+def test_new_order_on_whatsapp_qatar_inbox_is_ignored(services):
+    body = json.dumps(conv_updated(["new-order"], inbox_id=1)).encode()
+    r = TestClient(relay.app).post("/chatwoot/webhook", content=body, headers=signed(body, delivery="q1"))
+    assert r.json() == {"status": "ignored", "reason": "inbox"}
+
+
+async def test_rapid_label_clicks_debounce_into_a_single_hermes_run(services):
+    services.conversations[(1, 42)] = {
+        "id": 42,
+        "inbox_id": 2,
+        "labels": ["new-order", "self-pickup"],
+        "custom_attributes": {},
+        "meta": {"sender": {"name": "Jad", "phone_number": "+96170111222"}},
+    }
+    services.history[(1, 42)] = [{"id": 1, "message_type": 0, "private": False, "content": "Last Lap softcover EN for Karim, boy", "attachments": []}]
+    services.hermes_reply = "Created #2416 — waiting on photo.\n[[ORDER:#2416]] [[WAITING_PHOTO]]"
+
+    b1 = json.dumps(conv_updated(["new-order"])).encode()
+    b2 = json.dumps(conv_updated(["new-order", "self-pickup"])).encode()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay.app), base_url="http://test") as client:
+        await client.post("/chatwoot/webhook", content=b1, headers=signed(b1, delivery="r1"))
+        await client.post("/chatwoot/webhook", content=b2, headers=signed(b2, delivery="r2"))
+        await asyncio.sleep(0.2)
+
+    assert len(services.hermes_calls) == 1
+    assert services.conversations[(1, 42)]["custom_attributes"]["mbs_waiting_photo"] == "true"
+
+
+async def test_adding_paid_label_later_updates_existing_order_and_follow_up_photo_attaches_silently(services):
+    services.conversations[(1, 42)] = {
+        "id": 42,
+        "inbox_id": 2,
+        "labels": ["new-order", "paid"],
+        "custom_attributes": {"mbs_order": "#2416", "mbs_labels_synced": "new-order", "mbs_waiting_photo": "true"},
+        "meta": {"sender": {"name": "Jad", "phone_number": "+96170111222"}},
+    }
+    services.hermes_reply = "Marked #2416 as paid.\n[[ORDER:#2416]] [[WAITING_PHOTO]]"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay.app), base_url="http://test") as client:
+        b_paid = json.dumps(conv_updated(["new-order", "paid"], custom_attributes=services.conversations[(1, 42)]["custom_attributes"])).encode()
+        r = await client.post("/chatwoot/webhook", content=b_paid, headers=signed(b_paid, delivery="p1"))
+        assert r.json() == {"status": "order_queued"}
+        await asyncio.sleep(0.2)
+
+        assert "newly added label(s): paid" in text_of(services.last_user_content())
+        assert services.conversations[(1, 42)]["custom_attributes"]["mbs_labels_synced"] == "new-order,paid"
+        assert services.customer_texts() == []
+
+        # Now customer sends the missing photo in the open conversation -> silent photo attach + sheet generation!
+        services.hermes_reply = "Photo attached to #2416 and character sheet started.\n[[ORDER:#2416]]"
+        msg_payload = {
+            "event": "message_created",
+            "message_type": "incoming",
+            "private": False,
+            "content": "Here is Karim's photo",
+            "attachments": [photo()],
+            "account": {"id": 1},
+            "conversation": {
+                "id": 42,
+                "inbox_id": 2,
+                "status": "open",
+                "labels": ["new-order", "paid"],
+                "custom_attributes": services.conversations[(1, 42)]["custom_attributes"],
+            },
+        }
+        b_photo = json.dumps(msg_payload).encode()
+        r_photo = await client.post("/chatwoot/webhook", content=b_photo, headers=signed(b_photo, delivery="p2"))
+        assert r_photo.json() == {"status": "order_photo_queued"}
+        await asyncio.sleep(0.2)
+
+    assert len(services.hermes_calls) == 2
+    assert PHOTO_URL in text_of(services.last_user_content())
+    assert services.conversations[(1, 42)]["custom_attributes"]["mbs_waiting_photo"] == "false"
+    assert services.customer_texts() == []
+    assert "Photo attached to #2416" in services.private_notes()[-1]

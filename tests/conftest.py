@@ -6,10 +6,12 @@ from pathlib import Path
 os.environ.update(
     CHATWOOT_URL="https://chat.example.com",
     CHATWOOT_BOT_TOKEN="bot-token",
+    CHATWOOT_API_TOKEN="user-api-token",
     CHATWOOT_WEBHOOK_SECRET="hook-secret",
     HERMES_API_URL="http://hermes:8642",
     HERMES_API_KEY="hermes-key",
     OPENAI_API_KEY="openai-key",
     BATCH_SECONDS="0.05",
+    ORDER_BATCH_SECONDS="0.05",
 )
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
