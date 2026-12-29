@@ -13,5 +13,6 @@ os.environ.update(
     OPENAI_API_KEY="openai-key",
     BATCH_SECONDS="0.05",
     ORDER_BATCH_SECONDS="0.05",
+    CONTACT_LABEL_POLL_SECONDS="0",
 )
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

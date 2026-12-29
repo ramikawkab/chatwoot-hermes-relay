@@ -43,6 +43,7 @@ class Services:
         self.conversations = {}  # (account_id, conv_id) -> dict
         self.history = {}  # (account_id, conv_id) -> list[dict]
         self.custom_attr_calls = []  # (headers, json body)
+        self.contacts = {}  # (account_id, contact_id) -> {"id": ..., "labels": [...]}
         self.files = {
             PHOTO_URL: (PHOTO, "image/jpeg"),
             VOICE_URL: (VOICE, "audio/ogg"),
@@ -73,6 +74,27 @@ class Services:
         if request.method == "POST" and url.endswith("/toggle_status"):
             self.sent.append({"status": json.loads(request.content)["status"], "url": url})
             return httpx.Response(200, json={})
+        if request.url.path.endswith("/contacts") and request.method == "GET":
+            label = request.url.params.get("labels[]")
+            matches = [c for (acc, _), c in self.contacts.items() if label in c.get("labels", [])]
+            return httpx.Response(200, json={"payload": matches})
+        if "/contacts/" in request.url.path and request.url.path.endswith("/labels"):
+            parts = request.url.path.split("/")
+            ckey = (int(parts[parts.index("accounts") + 1]), int(parts[parts.index("contacts") + 1]))
+            if request.method == "GET":
+                return httpx.Response(200, json={"payload": self.contacts.get(ckey, {}).get("labels", [])})
+            self.contacts.setdefault(ckey, {"id": ckey[1]})["labels"] = json.loads(request.content).get("labels", [])
+            return httpx.Response(200, json={"payload": self.contacts[ckey]["labels"]})
+        if "/contacts/" in request.url.path and request.url.path.endswith("/conversations"):
+            parts = request.url.path.split("/")
+            ckey = (int(parts[parts.index("accounts") + 1]), int(parts[parts.index("contacts") + 1]))
+            convs = [c for (acc, _), c in self.conversations.items() if acc == ckey[0] and c.get("contact_id") == ckey[1]]
+            return httpx.Response(200, json={"payload": convs})
+        if "/conversations/" in request.url.path and request.url.path.endswith("/labels") and request.method == "POST":
+            parts = request.url.path.split("/")
+            key = (int(parts[parts.index("accounts") + 1]), int(parts[parts.index("conversations") + 1]))
+            self.conversations.setdefault(key, {"id": key[1], "inbox_id": 2})["labels"] = json.loads(request.content).get("labels", [])
+            return httpx.Response(200, json={"payload": self.conversations[key]["labels"]})
         if request.method == "POST" and url.endswith("/custom_attributes"):
             body = json.loads(request.content)
             self.custom_attr_calls.append((dict(request.headers), body))
@@ -646,3 +668,30 @@ async def test_adding_paid_label_later_updates_existing_order_and_follow_up_phot
     assert services.conversations[(1, 42)]["custom_attributes"]["mbs_waiting_photo"] == "false"
     assert services.customer_texts() == []
     assert "Photo attached to #2416" in services.private_notes()[-1]
+
+
+async def test_contact_level_new_order_label_promotes_to_whatsapp_main_conversation_and_runs_intake(services):
+    services.contacts[(1, 2)] = {"id": 2, "labels": ["new-order", "paid", "vip"]}
+    services.conversations[(1, 7)] = {
+        "id": 7,
+        "contact_id": 2,
+        "inbox_id": 2,
+        "status": "open",
+        "labels": [],
+        "custom_attributes": {},
+        "meta": {"sender": {"name": "Rami", "phone_number": "+9613999888"}},
+    }
+    services.history[(1, 7)] = [
+        {"id": 1, "message_type": 0, "private": False, "content": "Scouzi Vouzi, football story, hardcover English", "attachments": []},
+    ]
+    services.hermes_reply = "Created #2420 (Scouzi Vouzi — Lebanon Legend, Hardcover, EN).\n[[ORDER:#2420]] [[WAITING_PHOTO]]"
+
+    moved = await relay.sync_contact_order_labels(1)
+    assert moved == 1
+    await asyncio.sleep(0.2)
+
+    assert services.conversations[(1, 7)]["labels"] == ["new-order", "paid"]
+    assert services.contacts[(1, 2)]["labels"] == ["vip"]  # non-order contact labels stay intact
+    assert len(services.hermes_calls) == 1
+    assert "Created #2420" in services.private_notes()[-1]
+    assert services.customer_texts() == []

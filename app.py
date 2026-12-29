@@ -66,6 +66,8 @@ ORDER_MODIFIER_LABELS = frozenset(
 ORDER_INBOX_IDS = frozenset(
     int(x.strip()) for x in _env("ORDER_INBOX_IDS", "2").split(",") if x.strip().isdigit()
 )
+ORDER_ACCOUNT_ID = int(_env("ORDER_ACCOUNT_ID", "1"))
+CONTACT_LABEL_POLL_SECONDS = float(_env("CONTACT_LABEL_POLL_SECONDS", "8"))
 ORDER_BATCH_SECONDS = float(_env("ORDER_BATCH_SECONDS", "4"))
 MAX_ORDER_PHOTOS = int(_env("MAX_ORDER_PHOTOS", "6"))
 MAX_ORDER_VOICES = int(_env("MAX_ORDER_VOICES", "5"))
@@ -156,8 +158,13 @@ Key = tuple[int, int]
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    yield
-    await answer_queued_now()
+    poller = asyncio.create_task(_poll_contact_order_labels()) if CHATWOOT_API_TOKEN and CONTACT_LABEL_POLL_SECONDS > 0 else None
+    try:
+        yield
+    finally:
+        if poller:
+            poller.cancel()
+        await answer_queued_now()
 
 
 app = FastAPI(title="Chatwoot-Hermes relay", lifespan=lifespan)
@@ -895,6 +902,73 @@ async def _run_order_photos(key: Key) -> None:
         batch = order_photo_pending.pop(key, [])
         if batch:
             await handle_order_photos(key, batch)
+
+
+async def sync_contact_order_labels(account_id: int = ORDER_ACCOUNT_ID) -> int:
+    """In Chatwoot's right sidebar, team members may click '+ Add label' under Contact Labels instead of
+    Conversation Labels. Chatwoot sends no webhook for Contact label changes, so we promote `new-order`
+    (plus `paid` / `self-pickup`) from the Contact onto their latest `whatsapp-main` Conversation."""
+    if not CHATWOOT_API_TOKEN:
+        return 0
+    headers = _cw_headers(api=True)
+    moved = 0
+    for trigger_label in (ORDER_LABEL, *sorted(ORDER_MODIFIER_LABELS)):
+        r = await http.get(
+            f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/contacts",
+            params={"labels[]": trigger_label},
+            headers=headers,
+        )
+        r.raise_for_status()
+        for contact in r.json().get("payload") or []:
+            cid = contact.get("id")
+            if not cid:
+                continue
+            lr = await http.get(f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/contacts/{cid}/labels", headers=headers)
+            lr.raise_for_status()
+            c_labels = {str(x).strip().lower() for x in (lr.json().get("payload") or []) if str(x).strip()}
+            order_tags = c_labels & ({ORDER_LABEL} | ORDER_MODIFIER_LABELS)
+            if not order_tags:
+                continue
+
+            cr = await http.get(f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/contacts/{cid}/conversations", headers=headers)
+            cr.raise_for_status()
+            convs = cr.json().get("payload") or []
+            target = next((c for c in convs if c.get("inbox_id") in ORDER_INBOX_IDS), None)
+            if not target or not target.get("id"):
+                continue
+            conv_id = target["id"]
+            conv_labels = {str(x).strip().lower() for x in (target.get("labels") or []) if str(x).strip()}
+            # Modifier labels alone (`paid`, `self-pickup`) only promote onto a conversation that already has `new-order`.
+            if ORDER_LABEL not in order_tags and ORDER_LABEL not in conv_labels:
+                continue
+
+            merged_conv_labels = sorted(conv_labels | order_tags)
+            pr = await http.post(
+                f"{_conversation_url(account_id, conv_id)}/labels",
+                json={"labels": merged_conv_labels},
+                headers=headers,
+            )
+            pr.raise_for_status()
+            remaining_contact_labels = sorted(c_labels - order_tags)
+            await http.post(
+                f"{CHATWOOT_URL}/api/v1/accounts/{account_id}/contacts/{cid}/labels",
+                json={"labels": remaining_contact_labels},
+                headers=headers,
+            )
+            enqueue_order_event((account_id, conv_id))
+            moved += 1
+    return moved
+
+
+async def _poll_contact_order_labels() -> None:
+    while True:
+        try:
+            await sync_contact_order_labels()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("Contact label poll failed")
+        await asyncio.sleep(CONTACT_LABEL_POLL_SECONDS)
 
 
 # ----------------------------------------------------------------------------
