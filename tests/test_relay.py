@@ -746,3 +746,118 @@ async def test_mbs_reference_code_in_chat_is_surfaced_in_header_and_transcript(s
     assert "Detected Website/Ad Reference Code: MBS-SX593 (pass in channel_note)" in prompt
     assert "Ref MBS-SX593" in prompt
 
+
+async def test_team_confirmation_photos_are_shown_inline_with_numbered_tags_and_reply_context(services):
+    team_url_1 = CHAT + "/rails/active_storage/blobs/redirect/t1/sophia_confirm.jpg"
+    team_url_2 = CHAT + "/rails/active_storage/blobs/redirect/t2/yasmina_confirm.jpg"
+    services.files[team_url_1] = (PNG, "image/png")
+    services.files[team_url_2] = (PHOTO, "image/jpeg")
+    services.conversations[(1, 126)] = {
+        "id": 126,
+        "inbox_id": 2,
+        "labels": ["new-order"],
+        "custom_attributes": {},
+        "meta": {"sender": {"name": "Nour", "phone_number": "+96170888999"}},
+    }
+    services.history[(1, 126)] = [
+        {"id": 10, "message_type": 0, "private": False, "content": "Little Champion for Sophia & Lebanon Legend for Yasmina", "attachments": []},
+        {"id": 11, "message_type": 0, "private": False, "content": "", "attachments": [{"id": 101, "file_type": "image", "data_url": PHOTO_URL, "extension": "jpg"}]},
+        {"id": 12, "message_type": 1, "private": False, "content": "Can you confirm this please", "attachments": [{"id": 102, "file_type": "image", "data_url": team_url_1, "extension": "png"}]},
+        {"id": 13, "message_type": 1, "private": False, "content": "", "attachments": [{"id": 103, "file_type": "image", "data_url": team_url_2, "extension": "jpg"}]},
+        {"id": 14, "message_type": 0, "private": False, "content": "Yes confirmed!", "content_attributes": {"in_reply_to": 12}, "attachments": []},
+    ]
+    services.hermes_reply = "Created #2612 Sophia & #2613 Yasmina using confirmed team photos.\n[[ORDER:#2612,#2613]]"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay.app), base_url="http://test") as client:
+        b = json.dumps(conv_updated(["new-order"], conversation_id=126)).encode()
+        await client.post("/chatwoot/webhook", content=b, headers=signed(b, delivery="tc1"))
+        await asyncio.sleep(0.2)
+
+    content = services.last_user_content()
+    prompt = text_of(content)
+    inline_imgs = parts(content, "image_url")
+    assert len(inline_imgs) == 3
+    assert f"[Customer Photo 1 (inline image #1): {PHOTO_URL}]" in prompt
+    assert f"[Team Photo 1 (inline image #2): {team_url_1}]" in prompt
+    assert f"[Team Photo 2 (inline image #3): {team_url_2}]" in prompt
+    assert '[Customer — replying to Team ("Can you confirm this please", Team Photo 1)] Yes confirmed!' in prompt
+
+
+async def test_large_order_photos_are_compacted_for_inline_vision_while_keeping_original_url():
+    out = io.BytesIO()
+    Image.new("RGB", (1800, 1800), (120, 80, 200)).save(out, "PNG", compress_level=0)
+    big_png = out.getvalue()
+    assert len(big_png) > relay.ORDER_INLINE_COMPRESS_OVER
+
+    data_url, used = relay._order_inline_image(big_png, "image/png", "png")
+    assert data_url.startswith("data:image/jpeg;base64,")
+    assert used < len(big_png)
+
+
+async def test_text_confirmation_on_waiting_photo_order_attaches_confirmed_team_photo_and_skips_when_no_photo(services):
+    team_confirm_url = CHAT + "/rails/active_storage/blobs/redirect/t9/daniel_confirm.jpg"
+    services.files[team_confirm_url] = (PHOTO, "image/jpeg")
+    services.conversations[(1, 936)] = {
+        "id": 936,
+        "inbox_id": 2,
+        "status": "open",
+        "labels": ["new-order"],
+        "custom_attributes": {"mbs_order": "#2611", "mbs_labels_synced": "new-order", "mbs_waiting_photo": "true"},
+        "meta": {"sender": {"name": "Hiam", "phone_number": "+96171000111"}},
+    }
+    # Case 1: zero photos anywhere in chat yet -> customer text "Sending tonight" causes 0 Hermes calls
+    services.history[(1, 936)] = [
+        {"id": 1, "message_type": 0, "private": False, "content": "Daniel, Lebanon Legend", "attachments": []},
+    ]
+    msg_no_photo = {
+        "id": 2,
+        "event": "message_created",
+        "message_type": "incoming",
+        "private": False,
+        "content": "I will send the photo tonight",
+        "attachments": [],
+        "account": {"id": 1},
+        "conversation": {
+            "id": 936,
+            "inbox_id": 2,
+            "status": "open",
+            "labels": ["new-order"],
+            "custom_attributes": services.conversations[(1, 936)]["custom_attributes"],
+        },
+    }
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay.app), base_url="http://test") as client:
+        b0 = json.dumps(msg_no_photo).encode()
+        r0 = await client.post("/chatwoot/webhook", content=b0, headers=signed(b0, delivery="wp0"))
+        assert r0.json() == {"status": "order_photo_queued"}
+        await asyncio.sleep(0.2)
+        assert services.hermes_calls == []
+
+        # Case 2: Team sent confirmation photo, customer replies "Wait let me check" -> [[NO_ACTION]] keeps waiting silently
+        services.history[(1, 936)].extend([
+            {"id": 3, "message_type": 1, "private": False, "content": "Please confirm", "attachments": [{"id": 201, "file_type": "image", "data_url": team_confirm_url}]},
+        ])
+        services.hermes_reply = "[[NO_ACTION]] [[ORDER:#2611]] [[WAITING_PHOTO]]"
+        msg_wait = {**msg_no_photo, "id": 4, "content": "Wait let me check"}
+        b1 = json.dumps(msg_wait).encode()
+        await client.post("/chatwoot/webhook", content=b1, headers=signed(b1, delivery="wp1"))
+        await asyncio.sleep(0.2)
+        assert len(services.hermes_calls) == 1
+        assert services.private_notes() == []
+        assert services.conversations[(1, 936)]["custom_attributes"]["mbs_waiting_photo"] == "true"
+
+        # Case 3: Customer now replies "Yes confirmed!" -> attaches Team Photo 1 and clears mbs_waiting_photo
+        services.history[(1, 936)].append({"id": 4, "message_type": 0, "private": False, "content": "Wait let me check", "attachments": []})
+        services.hermes_reply = "Confirmed photo attached to #2611 and character sheet started.\n[[ORDER:#2611]]"
+        msg_yes = {**msg_no_photo, "id": 5, "content": "Yes confirmed!"}
+        b2 = json.dumps(msg_yes).encode()
+        await client.post("/chatwoot/webhook", content=b2, headers=signed(b2, delivery="wp2"))
+        await asyncio.sleep(0.2)
+
+    assert len(services.hermes_calls) == 2
+    last_prompt = text_of(services.last_user_content())
+    assert f"[Team Photo 1 (inline image #1): {team_confirm_url}]" in last_prompt
+    assert "Yes confirmed!" in last_prompt
+    assert services.conversations[(1, 936)]["custom_attributes"]["mbs_waiting_photo"] == "false"
+    assert "Confirmed photo attached to #2611" in services.private_notes()[-1]
+    assert services.customer_texts() == []
+

@@ -37,7 +37,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from PIL import Image
+from PIL import Image, ImageOps
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("relay")
@@ -69,7 +69,7 @@ ORDER_INBOX_IDS = frozenset(
 ORDER_ACCOUNT_ID = int(_env("ORDER_ACCOUNT_ID", "1"))
 CONTACT_LABEL_POLL_SECONDS = float(_env("CONTACT_LABEL_POLL_SECONDS", "8"))
 ORDER_BATCH_SECONDS = float(_env("ORDER_BATCH_SECONDS", "4"))
-MAX_ORDER_PHOTOS = int(_env("MAX_ORDER_PHOTOS", "6"))
+MAX_ORDER_PHOTOS = int(_env("MAX_ORDER_PHOTOS", "12"))
 MAX_ORDER_VOICES = int(_env("MAX_ORDER_VOICES", "5"))
 ADMIN_BASE_URL = _env("ADMIN_BASE_URL", "https://admin.mybelovedstories.com").rstrip("/")
 
@@ -121,7 +121,15 @@ ORDER_SYSTEM_PROMPT = _env(
     "   - If 'paid' is in the Chatwoot labels, set paid_already=true and payment_method='whish' (if Whish is mentioned) or 'manual' (never 'cod' with paid_already=true). Otherwise default to payment_method='cod' unless unpaid Whish was agreed.\n"
     "   - If a custom price was agreed in chat: use 'total' + 'reason' whenever pickup=true, items, letter, or reuse_order_id is used; use 'amount' only on plain single/multi-storybook courier orders.\n"
     "   - If the customer ordered for multiple children, link them in one checkout via extra_books.\n"
-    "   - Pass each child's clearest face photo URL via photo_link using the exact URL from the transcript. If no photo was sent yet, still create the order without photo_link.\n"
+    "   - Child reference photo selection (CRITICAL — use the LASTLY APPROVED reference image per child):\n"
+    "     * Our team usually edits/crops/fixes the child's photo into a clean front-facing portrait and sends it (or multiple portraits, e.g. one per child or revised versions) in the chat asking the client to confirm ('Please confirm', 'Can you confirm this please', 'Please confirm eza hay mniha', etc.).\n"
+    "     * Visually inspect all inline [Team Photo ...] and [Customer Photo ...] images alongside the chronological messages, voice-note transcripts, and quoted replies:\n"
+    "       1) NEVER use an illustrated book cover preview, story spread mockup, or promo graphic (with story title text, illustrated scenery, or the My Beloved Stories logo) as photo_link — only real/cleaned child portrait reference photos.\n"
+    "       2) Whenever our team sent child reference photo(s) ([Team Photo N]) for confirmation and the client confirmed/approved them (e.g. 'yes', 'ok', 'تمام', 'confirmed', 👍/❤️, a confirming voice note, or confirming the final order summary afterwards), you MUST pass the lastly approved [Team Photo N] URL for each child in photo_link — NOT the client's earlier raw [Customer Photo M] URL.\n"
+    "       3) If multiple confirmation rounds happened for a child, use ONLY the latest approved photo (unless the client explicitly rejected the newer edit and asked to use an earlier approved Team photo or their own original photo).\n"
+    "       4) For multi-child orders, visually match each [Team Photo N] against each child's name, gender, age, and earlier [Customer Photo M] so every child gets their exact approved URL in photo_link / extra_books[i].photo_link without swapping siblings.\n"
+    "       5) If our team sent a child reference photo asking for confirmation at the end of the chat and the client has NOT confirmed/approved it yet (and did not approve another final photo after it), leave photo_link empty for that child, note that it is waiting for client photo confirmation, and include [[WAITING_PHOTO]].\n"
+    "       6) Fall back to the client's clearest [Customer Photo M] ONLY when our team never sent a child reference confirmation photo for that child and proceeded directly with the client's photo.\n"
     "4. Immediately after creating the order (or adding a photo), if at least one child has both a photo and gender, call mbs_order_action with action='generate_sheets' on the main order (passing any extra order numbers in 'orders') so Character Sheet and puzzle generation start right away.\n"
     "5. Keep your private note concise (2-5 lines): order number(s), child + book + format + language, payment & delivery/self-pickup, whether Character Sheet generation started or what is still missing, and link https://admin.mybelovedstories.com/orders/<order_id> when known.\n"
     "6. On the very last line of your response, output machine tags: [[ORDER:#1234]] (comma-separated if multiple, when an order exists) and [[WAITING_PHOTO]] (only if an order still needs a child photo).",
@@ -649,36 +657,70 @@ def _needs_order_sync(labels: list | set, attrs: dict) -> bool:
     return False
 
 
+ORDER_INLINE_COMPRESS_OVER = 350 * 1024
+ORDER_INLINE_MAX_SIDE = 1280
+
+
+def _order_inline_image(data: bytes, content_type: str, ext: str | None = None) -> tuple[str, int]:
+    """Build a compact inline vision data URL for Hermes while keeping small images untouched.
+    Admin always receives the original full-resolution Chatwoot URL in photo_link."""
+    if len(data) > ORDER_INLINE_COMPRESS_OVER:
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                im = ImageOps.exif_transpose(im)
+                rgb = Image.new("RGB", im.size, "white")
+                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                    rgba = im.convert("RGBA")
+                    rgb.paste(rgba, mask=rgba.getchannel("A"))
+                else:
+                    rgb = im.convert("RGB")
+                rgb.thumbnail((ORDER_INLINE_MAX_SIDE, ORDER_INLINE_MAX_SIDE))
+                out = io.BytesIO()
+                rgb.save(out, "JPEG", quality=85)
+                compact = out.getvalue()
+                return f"data:image/jpeg;base64,{base64.b64encode(compact).decode()}", len(compact)
+        except Exception:  # noqa: BLE001
+            pass
+    if not content_type.startswith("image/"):
+        guessed = mimetypes.guess_type(f"photo.{ext or 'jpg'}")[0] or ""
+        content_type = guessed if guessed.startswith("image/") else "image/jpeg"
+    return f"data:{content_type};base64,{base64.b64encode(data).decode()}", len(data)
+
+
 async def _build_order_context(conv: dict, messages: list[dict]) -> tuple[str, list[str]]:
     sender = ((conv.get("meta") or {}).get("sender")) or {}
     contact_name = (sender.get("name") or "").strip() or "Unknown"
     contact_phone = (sender.get("phone_number") or "").strip() or "Unknown"
     labels = sorted({str(x).strip().lower() for x in (conv.get("labels") or []) if str(x).strip()})
 
-    # Find which audio attachments are the last MAX_ORDER_VOICES incoming voice notes, and which images are newest.
-    audio_ids: list[int] = []
-    image_entries: list[tuple[int, str, str | None]] = []
+    # Find which audio attachments are the last MAX_ORDER_VOICES incoming voice notes,
+    # and which Customer + Team images are the last MAX_ORDER_PHOTOS images in the chat.
+    audio_ids: list[object] = []
+    image_keys: list[object] = []
     detected_refs: list[str] = []
     for idx, msg in enumerate(messages):
         if msg.get("private"):
             continue
-        incoming = msg.get("message_type") in (0, "incoming")
+        msg_type = msg.get("message_type")
+        incoming = msg_type in (0, "incoming")
+        public_turn = msg_type in (0, 1, "incoming", "outgoing")
         if incoming:
             for m in MBS_REF_RE.finditer(msg.get("content") or ""):
                 code = f"MBS-{m.group(1).upper()}"
                 if code not in detected_refs:
                     detected_refs.append(code)
-        for att in msg.get("attachments") or []:
+        for att_idx, att in enumerate(msg.get("attachments") or []):
             kind, url = att.get("file_type"), att.get("data_url") or ""
             if not url:
                 continue
+            att_key = att.get("id") or f"{idx}-{att_idx}"
             if incoming and kind == "audio":
-                audio_ids.append(att.get("id") or idx)
-            elif incoming and kind == "image":
-                image_entries.append((att.get("id") or idx, url, att.get("extension")))
+                audio_ids.append(att_key)
+            elif public_turn and kind == "image":
+                image_keys.append(att_key)
 
     transcribe_allow = set(audio_ids[-MAX_ORDER_VOICES:])
-    inline_allow = {entry[0] for entry in image_entries[-MAX_ORDER_PHOTOS:]}
+    inline_allow = set(image_keys[-MAX_ORDER_PHOTOS:])
 
     header = [
         "=== Chatwoot WhatsApp Order Intake ===",
@@ -693,7 +735,9 @@ async def _build_order_context(conv: dict, messages: list[dict]) -> tuple[str, l
     lines: list[str] = list(header)
     images: list[str] = []
     inline_bytes = 0
-    photo_num = 0
+    cust_photo_num = 0
+    team_photo_num = 0
+    msg_summary: dict[int, str] = {}
 
     for idx, msg in enumerate(messages):
         msg_type = msg.get("message_type")
@@ -711,44 +755,61 @@ async def _build_order_context(conv: dict, messages: list[dict]) -> tuple[str, l
             continue
 
         parts: list[str] = []
+        summary_bits: list[str] = []
         if text:
             parts.append(text)
+            one_line = " ".join(text.split())
+            summary_bits.append(f'"{one_line[:60]}"')
 
-        for att in msg.get("attachments") or []:
+        for att_idx, att in enumerate(msg.get("attachments") or []):
             kind, url = att.get("file_type"), att.get("data_url") or ""
-            att_key = att.get("id") or idx
-            if kind == "image" and url:
+            att_key = att.get("id") or f"{idx}-{att_idx}"
+            if kind == "image" and url and speaker in ("Customer", "Team"):
                 if speaker == "Customer":
-                    photo_num += 1
-                    tag = f"[Customer Photo {photo_num}: {url}]"
-                    if att_key in inline_allow:
-                        try:
-                            data, content_type = await _download(url, MAX_IMAGE_BYTES, public_only=False)
-                            if inline_bytes + len(data) <= MAX_INLINE_IMAGE_BYTES:
-                                inline_bytes += len(data)
-                                if not content_type.startswith("image/"):
-                                    guessed = mimetypes.guess_type(f"photo.{att.get('extension') or 'jpg'}")[0] or ""
-                                    content_type = guessed if guessed.startswith("image/") else "image/jpeg"
-                                images.append(f"data:{content_type};base64,{base64.b64encode(data).decode()}")
-                                tag = f"[Customer Photo {photo_num} (shown inline): {url}]"
-                        except Exception as exc:  # noqa: BLE001
-                            log.warning("Could not download customer photo %s: %s", url, exc)
-                    parts.append(tag)
+                    cust_photo_num += 1
+                    label = f"Customer Photo {cust_photo_num}"
                 else:
-                    parts.append(f"[Team Image: {url}]")
+                    team_photo_num += 1
+                    label = f"Team Photo {team_photo_num}"
+                summary_bits.append(label)
+                tag = f"[{label}: {url}]"
+                if att_key in inline_allow:
+                    try:
+                        data, content_type = await _download(url, MAX_IMAGE_BYTES, public_only=False)
+                        data_url, used_bytes = _order_inline_image(data, content_type, att.get("extension"))
+                        if inline_bytes + used_bytes <= MAX_INLINE_IMAGE_BYTES:
+                            inline_bytes += used_bytes
+                            images.append(data_url)
+                            tag = f"[{label} (inline image #{len(images)}): {url}]"
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("Could not download %s %s: %s", label, url, exc)
+                parts.append(tag)
             elif kind == "audio" and url and speaker == "Customer":
                 if att_key in transcribe_allow and OPENAI_API_KEY:
                     try:
                         transcript = await transcribe(url)
                         parts.append(f"(voice note) {transcript}" if transcript else "[Silent voice note]")
+                        if transcript:
+                            summary_bits.append(f'voice: "{transcript[:50]}"')
                     except Exception as exc:  # noqa: BLE001
                         log.warning("Order voice note transcription failed: %s", exc)
                         parts.append("[Voice note — transcription failed]")
                 else:
                     parts.append("[Earlier voice note]")
 
+        msg_id = msg.get("id")
+        if isinstance(msg_id, int) and summary_bits:
+            msg_summary[msg_id] = f"{speaker} ({', '.join(summary_bits)})"
+
+        reply_to = (msg.get("content_attributes") or {}).get("in_reply_to")
+        speaker_tag = (
+            f"{speaker} — replying to {msg_summary[reply_to]}"
+            if isinstance(reply_to, int) and reply_to in msg_summary
+            else speaker
+        )
+
         if parts:
-            lines.append(f"[{speaker}] " + "\n".join(parts))
+            lines.append(f"[{speaker_tag}] " + "\n".join(parts))
 
     return "\n".join(lines), images
 
@@ -811,6 +872,9 @@ async def handle_order_event(key: Key) -> None:
         await cw_send(account_id, conversation_id, f"{NOTE_PREFIX}\n{note_body}", private=True)
 
 
+NO_ACTION_TAG = "[[NO_ACTION]]"
+
+
 async def handle_order_photos(key: Key, batch: list[dict]) -> None:
     account_id, conversation_id = key
     try:
@@ -823,36 +887,39 @@ async def handle_order_photos(key: Key, batch: list[dict]) -> None:
     if not order_ref or attrs.get("mbs_waiting_photo") != "true":
         return
 
-    lines = [f"Follow-up customer message(s) with photo(s) for existing order {order_ref}:"]
-    images: list[str] = []
-    inline_bytes = 0
-    photo_num = 0
-    for payload in batch:
-        text = (payload.get("content") or "").strip()
-        if text:
-            lines.append(f"[Customer] {text}")
-        for att in payload.get("attachments") or []:
-            if att.get("file_type") == "image" and att.get("data_url"):
-                photo_num += 1
-                url = att["data_url"]
-                lines.append(f"[New Customer Photo {photo_num}: {url}]")
-                try:
-                    data, content_type = await _download(url, MAX_IMAGE_BYTES, public_only=False)
-                    if inline_bytes + len(data) <= MAX_INLINE_IMAGE_BYTES:
-                        inline_bytes += len(data)
-                        if not content_type.startswith("image/"):
-                            content_type = "image/jpeg"
-                        images.append(f"data:{content_type};base64,{base64.b64encode(data).decode()}")
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Could not load follow-up photo %s: %s", url, exc)
+    try:
+        history = await cw_get_messages(account_id, conversation_id)
+    except Exception:  # noqa: BLE001
+        history = []
 
-    if photo_num == 0:
-        return
-    lines.append(
-        "Attach the child's photo to the order with mbs_add_photo and start Character Sheet generation with "
-        "mbs_order_action action='generate_sheets'. End with [[ORDER:...]] (and [[WAITING_PHOTO]] only if another child still lacks a photo)."
+    seen_ids = {m.get("id") for m in history if m.get("id") is not None}
+    merged = list(history)
+    for payload in batch:
+        pid = payload.get("id")
+        if pid is None or pid not in seen_ids:
+            merged.append(payload)
+            if pid is not None:
+                seen_ids.add(pid)
+
+    has_any_photo = any(
+        not m.get("private")
+        and m.get("message_type") in (0, 1, "incoming", "outgoing")
+        and any(a.get("file_type") == "image" and a.get("data_url") for a in (m.get("attachments") or []))
+        for m in merged
     )
-    text_prompt = "\n".join(lines)
+    if not has_any_photo:
+        return
+
+    prompt_text, images = await _build_order_context(conv, merged)
+    follow_up_instructions = (
+        f"\n\n=== Follow-up Photo Check for Existing Order {order_ref} ===\n"
+        f"Existing order(s) {order_ref} are currently waiting for confirmed child reference photo(s).\n"
+        "- Check the latest messages above: if the client has now confirmed a [Team Photo N] (or provided a final photo when no Team confirmation image is pending), "
+        "attach each lastly approved child reference photo URL via mbs_add_photo and start generation via mbs_order_action action='generate_sheets'. "
+        "End with [[ORDER:...]] (plus [[WAITING_PHOTO]] ONLY if another child on the checkout still lacks a confirmed photo).\n"
+        f"- If no photo is confirmed yet (for example, the client asked to wait or rejected the photo without approving another one), do NOT call mbs_add_photo; reply ONLY with {NO_ACTION_TAG} [[ORDER:{order_ref}]] [[WAITING_PHOTO]]."
+    )
+    text_prompt = prompt_text + follow_up_instructions
     content: str | list = (
         [{"type": "text", "text": text_prompt}] + [{"type": "image_url", "image_url": {"url": i}} for i in images]
         if images
@@ -865,13 +932,14 @@ async def handle_order_photos(key: Key, batch: list[dict]) -> None:
         await cw_send(account_id, conversation_id, f"{NOTE_PREFIX} Photo attach failed: {type(exc).__name__}", private=True)
         return
 
-    note_body, new_order_ref, waiting_photo = _parse_order_reply(raw_reply)
+    silent_skip = NO_ACTION_TAG in raw_reply
+    note_body, new_order_ref, waiting_photo = _parse_order_reply(raw_reply.replace(NO_ACTION_TAG, ""))
     await cw_merge_custom_attributes(
         account_id,
         conversation_id,
         {"mbs_order": new_order_ref or order_ref, "mbs_waiting_photo": "true" if waiting_photo else "false"},
     )
-    if note_body:
+    if note_body and not silent_skip:
         await cw_send(account_id, conversation_id, f"{NOTE_PREFIX}\n{note_body}", private=True)
 
 
@@ -1040,17 +1108,15 @@ async def chatwoot_webhook(request: Request) -> dict:
     if not payload.get("account") or not conversation.get("id"):
         return {"status": "ignored", "reason": "missing ids"}
 
-    # Follow-up customer photo on an active `new-order` waiting for a photo (silent private note, even on open chats)
+    # Follow-up customer message on an active `new-order` waiting for a photo or photo confirmation (silent private note)
     conv_inbox = conversation.get("inbox_id") or payload.get("inbox", {}).get("id")
     conv_labels = {str(x).strip().lower() for x in (conversation.get("labels") or [])}
     conv_attrs = conversation.get("custom_attributes") or {}
-    has_image = any((a.get("file_type") == "image") for a in (payload.get("attachments") or []))
     if (
         CHATWOOT_API_TOKEN
         and conv_inbox in ORDER_INBOX_IDS
         and ORDER_LABEL in conv_labels
         and conv_attrs.get("mbs_waiting_photo") == "true"
-        and has_image
     ):
         enqueue_order_photo(payload)
         return {"status": "order_photo_queued"}
